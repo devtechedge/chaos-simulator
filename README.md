@@ -2,8 +2,8 @@
 
 Real-time chaos engineering dashboard with self-healing microservices, animated SVG topology, particle effects, scenario builder, and live telemetry.
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Vercel-black?logo=vercel)](https://chaos-simulation.vercel.app/)
 [![CI](https://github.com/devtechedge/chaos-simulator/actions/workflows/ci.yml/badge.svg)](https://github.com/devtechedge/chaos-simulator/actions/workflows/ci.yml)
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-Vercel-black?logo=vercel)](https://chaos-simulation.vercel.app)
 [![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=next.js)](https://nextjs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-blue?logo=typescript)](https://www.typescriptlang.org/)
 [![Bun](https://img.shields.io/badge/Bun-1.x-fbf0df?logo=bun)](https://bun.sh/)
@@ -61,8 +61,9 @@ This is the **only** public repo for the project.
 | Animation    | Framer Motion 12, Canvas particles |
 | Charts       | Recharts |
 | Runtime mode | Client-side simulation; no backend and no socket server |
-| CI           | GitHub Actions - unit, `tsc`, Playwright |
-| Package mgr  | Bun |
+| Security     | Content-Security-Policy, HSTS, COOP, `X-Frame-Options`, immutable static caching |
+| CI           | GitHub Actions - ESLint, unit, `tsc`, Playwright (`ubuntu-24.04`, Node 22) |
+| Package mgr  | Bun (`bun.lock` only) |
 
 ---
 
@@ -92,19 +93,26 @@ that work belongs on a host with a persistent process, not in this repo.
 
 | Check | How |
 |-------|-----|
-| Unit tests | Validation, simulation transitions, Scenario Builder presets |
-| Types | `ignoreBuildErrors` is **off** - `bun run typecheck` |
-| E2E | Playwright: dashboard, Scenario Builder, 500 inject, partition |
-| CI | [GitHub Actions](https://github.com/devtechedge/chaos-simulator/actions) on every push to `main` |
-| Supply chain | Unused template packages removed; Dependabot weekly (**patch/minor only** - do not merge majors blindly) |
+| Lint | `eslint .` with Next 16 core-web-vitals + TypeScript rules (React Compiler rules enforced) |
+| Unit tests | 35 unit tests: validation, simulation transitions, healing, deterministic initial latency, presets, CSP contract |
+| Types | `ignoreBuildErrors: false`, `strict` + `noImplicitAny` - `bun run typecheck` |
+| E2E | Playwright (4 Chromium smokes): dashboard, Scenario Builder, 500 inject, partition |
+| CI | [GitHub Actions](https://github.com/devtechedge/chaos-simulator/actions) on code pushes to `main` (`paths-ignore` skips docs-only pushes) |
+| Supply chain | `bun audit --production` 0 vulnerabilities; Dependabot weekly (**patch/minor only** - do not merge majors blindly) |
+
+Engine state transitions are pure helpers in `src/lib/chaos-sim.ts` wired into `useChaosEngine`: no side effects inside React state updaters, fixed per-incident heal thresholds (8-15 s), scenario step validation and timer cleanup, and deterministic initial sparkline samples so server HTML and client hydration match.
 
 ```bash
-bun install
+bun install --frozen-lockfile
+bun run lint
 bun run test
 bun run typecheck
 bunx playwright install chromium
 bun run test:e2e
+bun run audit
 ```
+
+`E2E_PORT` overrides the default Playwright port (`3000`) and `webServer` never reuses an already-running server on that port.
 
 ---
 
@@ -113,6 +121,8 @@ bun run test:e2e
 Portfolio demo: **no user login** on the public site. The browser simulation is the whole product, so it holds no secrets, accepts no cross-user traffic, and mutates nothing outside the visitor's own tab.
 
 Injection inputs are still untrusted: scenario names and anomaly types pass through the allow-lists and length caps in `src/lib/chaos-validation.ts` before they reach the simulation.
+
+HTTP security headers include a Content-Security-Policy (`default-src 'self'`, no external scripts or sockets, `'unsafe-eval'` in development only, `object-src 'none'`, `frame-ancestors 'none'`), HSTS, COOP, and immutable caching on production `/_next/static` assets.
 
 Details: **[SECURITY.md](SECURITY.md)**.
 

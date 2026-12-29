@@ -1,8 +1,8 @@
 # Security Assessment - Chaos Simulator
 
 **Date:** 2026-09-06
-**Revised:** 2026-09-16 (socket layer removed from this repo)
-**Scope:** Auth, injection, XSS, dependency risk, network exposure, secrets hygiene
+**Revised:** 2026-12-30 (CSP, immutable static caching, pure engine state transitions, dependency audit)
+**Scope:** Auth, injection, XSS, CSP and HTTP headers, dependency risk, network exposure, secrets hygiene
 **Context:** The public deploy is a **client-side simulation** on Vercel. This repository ships the
 dashboard only: there is no Socket.io server, no `/api` routes, and no rewrite to a local engine.
 
@@ -20,12 +20,13 @@ dashboard only: there is no Socket.io server, no `/api` routes, and no rewrite t
 |------|------|--------|
 | Authentication | **N/A (by design)** | No user login; public demo dashboard |
 | Authorization | **N/A** | No server-side control plane in this repo |
-| XSS | **Low** | No `dangerouslySetInnerHTML` found; React text escaping used |
+| XSS | **Low** | React text escaping; CSP restricts scripts to self + inline and blocks plugins/framing |
 | Injection (SQL) | **N/A** | No database; Prisma/SQLite template removed |
-| Dependency CVEs | **Reduced** | Unused packages dropped; remaining high-risk template deps gone |
-| Secrets in repo | **Low** | `.env*` gitignored; `.env.example` has no secrets |
-| CORS | **N/A** | No server, so no cross-origin surface |
-| Build config | **Hardened** | `ignoreBuildErrors` is **false** - type errors fail CI/build |
+| HTTP headers | **Hardened** | CSP, `X-Frame-Options: DENY`, `frame-ancestors 'none'`, `nosniff`, COOP, HSTS, Referrer-Policy, Permissions-Policy |
+| Dependency CVEs | **Production 0** | `bun audit --production` clean; 2 moderate build-time lint `minimatch` advisories accepted (see §4) |
+| Secrets in repo | **Low** | `.env*` gitignored; `.env.example` states no env vars are needed |
+| CORS | **N/A** | No server, so no credentialed cross-origin surface |
+| Build config | **Hardened** | `ignoreBuildErrors` is **false**, `strict` + `noImplicitAny`, `reactStrictMode: true`, lint clean in CI |
 
 **Overall (public Vercel demo):** Low residual risk. The product is a browser-only simulation with
 no backend secrets and no auth boundary to break.
@@ -95,16 +96,26 @@ so their CVE surface is gone from this repo.
 ### How to re-audit
 
 ```bash
-bun install
-bun audit
+bun install --frozen-lockfile
+bun audit --production   # shipped dependency tree
+bun audit                # includes dev / build toolchain
 ```
 
-The repository is installed and built with Bun only. There is no `package-lock.json`:
-Dependabot reads the npm lockfile in preference to `bun.lock`, so a committed npm lock
-made it report versions this project does not actually ship. Removing it also means npm can
-no longer be used to resolve this tree, which is deliberate: `@rainbow-me/rainbowkit` peers on
-`wagmi ^2.9.0` while the project is on wagmi 3, so `npm install` fails with ERESOLVE.
-Bun is what CI uses, and `bun install --frozen-lockfile` is the reproducibility guarantee.
+The repository is installed, tested, and built with Bun only (`bun.lock`). There is no
+`package-lock.json`: a committed npm lock previously made Dependabot scan a tree CI never ran.
+
+**Current audit status (2026-12-30):**
+- Production (`bun audit --production`): **0 vulnerabilities**.
+- Full tree (`bun audit`): **2 moderate** `minimatch` advisories (`GHSA-g3hv-75wg-m249`,
+  `GHSA-c859-jr93-m5j4`) reachable only through `eslint > @eslint/eslintrc > minimatch` and
+  `@typescript-eslint/typescript-estree` (which pins `minimatch@^10.2.2`, while the fix ships in
+  `minimatch@11`). These run at lint/build time on local source paths, never in the deployed app.
+  Accepted as build-time residual risk rather than forcing a breaking major override.
+- 2026-12-30 remediation: bumped `eslint-config-next` to `16.5.3` (exact match with `next`),
+  added targeted overrides `source-map-js@^1.2.2` and `cross-spawn@^7.1.2`, and ran `bun audit fix`
+  for `semver` and `zod` (cleared 7 advisories including critical `cross-spawn` and high `zod`).
+  Removed dead `tailwindcss-animate` and unloaded `tailwind.config.ts` (`tw-animate-css` already
+  provides Tailwind v4 animation utilities).
 
 ---
 
@@ -127,7 +138,9 @@ the deploy has nothing to expose.
 
 **Findings**
 - `.gitignore` excludes `.env`, `.env*.local`, and logs.
-- `.env.example` documents optional vars only and contains no credentials.
+- `.env.example` states that no environment variables are required and contains no credentials.
+- Scenario inputs run through `parseScenarioSteps` and `sanitizeScenarioName` in `runScenario`
+  (allow-listed services/anomaly types, max 12 steps, max 120 s per-step delay, control chars stripped).
 
 ---
 
@@ -141,6 +154,17 @@ No `/api` routes ship with this app. The placeholder `GET /api` "Hello, world!" 
 in an earlier pass, and the `/socket.io/*` rewrite to `localhost:3030` was removed on 2026-09-16.
 
 `next.config.ts` sets security headers for `/:path*` and keeps `ignoreBuildErrors` **off**.
+Both `next.config.ts` and `vercel.json` emit `Content-Security-Policy`:
+
+- Production policy: `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`.
+- `'unsafe-eval'` is added to `script-src` in development only (React dev runtime requirement).
+  `script-src` retains `'unsafe-inline'` because Next App Router streams inline RSC scripts and
+  `next-themes` injects an inline boot script; the CSP string is built once in `src/lib/csp.ts`.
+- `connect-src 'self'` blocks the browser from talking to external hosts (the simulation never
+  calls `fetch`, WebSocket, or workers).
+- `Cache-Control: public, max-age=31536000, immutable` applies to `/_next/static/*` in production
+  builds only, so `next dev` caching is unaffected.
+- `vercel.json` CSP equality with `src/lib/csp.ts` is asserted in `src/lib/csp.test.ts`.
 
 ---
 
@@ -149,7 +173,7 @@ in an earlier pass, and the `/socket.io/*` rewrite to `localhost:3030` was remov
 **Accepted for portfolio demo**
 - No user authentication on the public site.
 - Client-side chaos controls (they only affect the browser simulation).
-- `sharp` 0.34.x until Next 16 tracks 0.35.
+- 2 moderate build-time `minimatch` advisories in dev-only eslint tooling (see §4).
 
 **Not acceptable if a server is added later**
 - Open socket mutations without auth.
@@ -166,23 +190,26 @@ in an earlier pass, and the `/socket.io/*` rewrite to `localhost:3030` was remov
 5. **Done:** GitHub Dependabot + Playwright e2e (dashboard render, Scenario Builder, inject, partition) on CI.
 6. **Done (2026-09-16):** remove the `/socket.io/*` rewrite and the Socket.io badges; retarget the
    docs at the browser-only architecture this repo actually ships.
+7. **Done (2026-12-30):** add CSP (`src/lib/csp.ts` shared between `next.config.ts` and
+   `vercel.json`), production immutable static caching, deterministic initial latency samples
+   (hydration parity), pure engine transitions with fixed per-incident heal thresholds, scenario
+   validation + timer cleanup, `reactStrictMode: true`, `noImplicitAny`, and clean `eslint .` in CI.
 
 ---
 
 ## 10. How to re-test
 
 ```bash
-bun install
+bun install --frozen-lockfile
+bun run lint
 bun run test
 bun run typecheck
 bun run test:e2e
-npm audit --omit=dev
+bun run audit
 ```
 
 ## Repository visibility
 
-This repository is currently **public** for portfolio review. When the open-source build story is
-no longer needed, **the GitHub repo will go private**. Making the repo private reduces source
-disclosure; it does **not** replace strong production secrets, auth allow-lists, webhook
-signatures, or Vercel/Actions environment hygiene. Rotate any credential that was pasted into chat,
-tickets, or screenshots.
+This repository is **public** under the MIT license. Source disclosure is intentional and does
+not grant access to any infrastructure: the public deployment is a static-capable client-side
+simulation with no backend secrets, database, or server-side control plane.

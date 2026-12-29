@@ -45,7 +45,7 @@ export const metadata: Metadata = {
   ],
   authors: [{ name: "Chaos Simulator" }],
   icons: {
-    icon: "/logo.svg",
+    icon: [{ url: "/favicon.svg", type: "image/svg+xml" }],
   },
 };
 

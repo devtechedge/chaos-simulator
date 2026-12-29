@@ -40,4 +40,34 @@ test.describe('Chaos Simulator dashboard', () => {
       /NETWORK PARTITION|Massive Network Partition/i
     )
   })
+
+  test('serves CSP headers and hydrates without React mismatch errors', async ({ page }) => {
+    const hydrationErrors: string[] = []
+    page.on('console', (msg) => {
+      const text = msg.text()
+      if (/Hydration failed|Text content did not match|Minified React error #418/i.test(text)) {
+        hydrationErrors.push(text)
+      }
+    })
+    page.on('pageerror', (err) => hydrationErrors.push(err.message))
+
+    const response = await page.goto('/')
+    const csp = response?.headers()['content-security-policy'] ?? ''
+    const scriptSrc = csp.split('; ').find((p) => p.startsWith('script-src ')) ?? ''
+    expect(scriptSrc).toBe("script-src 'self' 'unsafe-inline' 'unsafe-eval'")
+    expect(csp.split('; ')).toEqual(
+      expect.arrayContaining([
+        "default-src 'self'",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+      ])
+    )
+
+    // Wait past first hydration window, toggle theme, and confirm no mismatch occurred.
+    await expect(page.getByRole('heading', { name: 'Chaos Simulator' })).toBeVisible()
+    await page.getByRole('button', { name: 'Toggle theme' }).click()
+    await page.waitForTimeout(1500)
+    expect(hydrationErrors).toEqual([])
+  })
 })
