@@ -38,8 +38,7 @@ function formatTimeAgo(ts: number): string {
 }
 
 function formatTimeOfDay(ts: number): string {
-  const d = new Date(ts)
-  return d.toLocaleTimeString('en-US', { hour12: false })
+  return new Date(ts).toISOString().slice(11, 19)
 }
 
 function formatDuration(ms: number): string {

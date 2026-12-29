@@ -89,8 +89,8 @@ export function LiveLog({ logs }: Props) {
                   <motion.div
                     key={log.id}
                     layout
-                    initial={{ opacity: 0, x: -10, backgroundColor: 'var(--accent)' }}
-                    animate={{ opacity: 1, x: 0, backgroundColor: 'transparent' }}
+                    initial={{ opacity: 0, x: -10 }}
+                    animate={{ opacity: 1, x: 0 }}
                     exit={{ opacity: 0, height: 0 }}
                     transition={{ duration: 0.4 }}
                     className={`flex items-start gap-2 py-1 px-2.5 rounded-md ${LEVEL_BG[log.level]}`}

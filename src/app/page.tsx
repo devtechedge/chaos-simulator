@@ -43,8 +43,7 @@ import {
 } from '@/components/chaos/ParticleOverlay'
 
 export default function Dashboard() {
-  const { theme, setTheme } = useTheme()
-  const [mounted, setMounted] = useState(false)
+  const { resolvedTheme, setTheme } = useTheme()
 
   // ============================================================
   // CHAOS ENGINE HOOK
@@ -69,13 +68,9 @@ export default function Dashboard() {
   // ============================================================
   const [soundOn, setSoundOn] = useState(false)
   const [scenarioOpen, setScenarioOpen] = useState(false)
-  const [simulationCycles, setSimulationCycles] = useState(0)
 
   const { toasts, pushToast, dismissToast } = useChaosToasts()
   const processedLogIds = useRef<Set<string>>(new Set())
-
-  // Fix hydration mismatch for theme toggle
-  useEffect(() => setMounted(true), [])
 
   // ============================================================
   // SOUND TOGGLE
@@ -102,7 +97,6 @@ export default function Dashboard() {
       }
 
       if (entry.level === 'CRITICAL') {
-        setSimulationCycles((prev) => prev + 1)
         soundManager.play('critical')
 
         const color =
@@ -226,18 +220,18 @@ export default function Dashboard() {
 
             <Separator orientation="vertical" className="h-5 hidden sm:block" />
 
-            {/* Theme toggle */}
-            {mounted && (
-              <Button
-                size="icon"
-                variant="ghost"
-                onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-                className="size-8 text-muted-foreground hover:text-foreground"
-                title="Toggle theme"
-              >
-                {theme === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
-              </Button>
-            )}
+            {/* Theme toggle: CSS-driven icons avoid hydration gate and work with `system` */}
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={() => setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')}
+              className="size-8 text-muted-foreground hover:text-foreground"
+              title="Toggle theme"
+              aria-label="Toggle theme"
+            >
+              <Sun className="size-4 hidden dark:block" />
+              <Moon className="size-4 block dark:hidden" />
+            </Button>
 
             {/* Sound toggle */}
             <Button
@@ -303,7 +297,7 @@ export default function Dashboard() {
           <KpiDisplay
             services={services}
             totalOutagesPrevented={totalOutagesPrevented}
-            simulationCycles={simulationCycles}
+            simulationCycles={anomalyHistory.length}
           />
         </div>
       </div>

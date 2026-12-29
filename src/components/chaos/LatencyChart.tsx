@@ -23,26 +23,34 @@ interface Props {
 
 function formatTime(ts: number) {
   const d = new Date(ts)
-  return `${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+  return `${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')}`
 }
 
 export function LatencyChart({ latencyHistory, services }: Props) {
-  // Merge all services into a single chart-data array indexed by timestamp
+  // Merge all services into a single chart-data array in one O(samples) pass
+  // per service instead of re-scanning each series with .find() per timestamp.
   const chartData = useMemo(() => {
-    const allTimestamps = new Set<number>()
+    const byTimestamp = new Map<number, Record<string, number | string>>()
     for (const name of SERVICE_NAMES) {
       const samples = latencyHistory[name] || []
-      for (const s of samples) allTimestamps.add(s.timestamp)
-    }
-    const sorted = Array.from(allTimestamps).sort((a, b) => a - b)
-    return sorted.map((ts) => {
-      const row: Record<string, number | string> = { timestamp: ts, time: formatTime(ts) }
-      for (const name of SERVICE_NAMES) {
-        const samples = latencyHistory[name] || []
-        const found = samples.find((s) => s.timestamp === ts)
-        row[name] = found ? found.latencyMs : 0
+      for (const s of samples) {
+        let row = byTimestamp.get(s.timestamp)
+        if (!row) {
+          row = { timestamp: s.timestamp, time: formatTime(s.timestamp) }
+          byTimestamp.set(s.timestamp, row)
+        }
+        row[name] = s.latencyMs
       }
-      return row
+    }
+    const rows = Array.from(byTimestamp.values()).sort(
+      (a, b) => Number(a.timestamp) - Number(b.timestamp)
+    )
+    return rows.map((row) => {
+      const out = { ...row }
+      for (const name of SERVICE_NAMES) {
+        if (out[name] === undefined) out[name] = 0
+      }
+      return out
     })
   }, [latencyHistory])
 
