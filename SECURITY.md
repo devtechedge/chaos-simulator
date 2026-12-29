@@ -102,7 +102,10 @@ bun audit                # includes dev / build toolchain
 ```
 
 The repository is installed, tested, and built with Bun only (`bun.lock`). There is no
-`package-lock.json`: a committed npm lock previously made Dependabot scan a tree CI never ran.
+`package-lock.json`. Dependabot is configured with `package-ecosystem: "bun"` so it updates
+`bun.lock` directly: Dependabot's `npm` ecosystem refuses Bun-managed repos (`cannot update
+bun.lock`) and previously targeted a stale deleted `package-lock.json`. Run `bun audit` locally
+for advisories on the Bun tree.
 
 **Current audit status (2026-12-30):**
 - Production (`bun audit --production`): **0 vulnerabilities**.

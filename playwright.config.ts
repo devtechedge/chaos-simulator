@@ -24,7 +24,7 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `npx next dev -p ${PORT}`,
+    command: `bunx next dev -p ${PORT}`,
     url: baseURL,
     reuseExistingServer: false,
     timeout: 120_000,
