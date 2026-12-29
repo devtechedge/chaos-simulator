@@ -1,22 +1,23 @@
 import type { NextConfig } from "next";
+import { buildContentSecurityPolicy } from "./src/lib/csp";
 
 const nextConfig: NextConfig = {
+  reactStrictMode: true,
   poweredByHeader: false,
   // Vercel does not use Next standalone output. Keep it for local `next start` only.
   ...(process.env.VERCEL ? {} : { output: "standalone" as const }),
   typescript: {
     ignoreBuildErrors: false,
   },
-  // Chaos intervals live in useEffect; Strict Mode would double-fire them in dev.
-  reactStrictMode: false,
   skipTrailingSlashRedirect: true,
   allowedDevOrigins: ["127.0.0.1", "localhost"],
   // No rewrites. The dashboard is a client-side simulation and ships no
-  // backend. An earlier revision proxied /socket.io/* to a local Bun engine
-  // on :3030; Vercel's serverless runtime cannot host a long-lived socket
-  // server, so that rule was dead config and has been removed.
+  // backend. Vercel's serverless runtime cannot host a long-lived socket
+  // server, and none is needed here.
 
   async headers() {
+    const isDev = process.env.NODE_ENV !== "production";
+
     return [
       {
         source: "/:path*",
@@ -34,11 +35,24 @@ const nextConfig: NextConfig = {
           },
           { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
           { key: "X-DNS-Prefetch-Control", value: "off" },
+          {
+            key: "Content-Security-Policy",
+            value: buildContentSecurityPolicy(isDev),
+          },
         ],
       },
+      ...(isDev
+        ? []
+        : [
+            {
+              source: "/_next/static/:path*",
+              headers: [
+                { key: "Cache-Control", value: "public, max-age=31536000, immutable" },
+              ],
+            },
+          ]),
     ];
   },
-
 };
 
 export default nextConfig;
