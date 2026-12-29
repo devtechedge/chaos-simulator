@@ -10,7 +10,6 @@
     "skipLibCheck": true,
     "strict": true,
     "noEmit": true,
-    "noImplicitAny": false,
     "esModuleInterop": true,
     "module": "esnext",
     "moduleResolution": "bundler",
@@ -39,7 +38,6 @@
   "exclude": [
     "node_modules",
     "**/*.test.ts",
-    "mini-services",
     "e2e",
     "playwright.config.ts"
   ]
