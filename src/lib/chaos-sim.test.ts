@@ -107,3 +107,54 @@ describe('telemetry helpers', () => {
     assert.equal(shouldHeal(null, 9000, 8000), false)
   })
 })
+
+describe('deterministic engine helpers', () => {
+  it('buildInitialLatencyHistory is deterministic across calls for hydration parity', async () => {
+    const { buildInitialLatencyHistory, INITIAL_LATENCY_REFERENCE_TS } = await import('./chaos-sim.ts')
+    const a = buildInitialLatencyHistory()
+    const b = buildInitialLatencyHistory()
+    assert.deepEqual(a, b)
+    for (const [name, samples] of Object.entries(a)) {
+      assert.equal(samples.length, MAX_LATENCY_SAMPLES)
+      assert.equal(samples.at(-1)?.timestamp, INITIAL_LATENCY_REFERENCE_TS)
+      for (const s of samples) assert.ok(s.latencyMs >= 1, `${name} latency positive`)
+    }
+  })
+
+  it('canInjectAnomaly blocks auto re-injection on unhealthy services but allows explicit type', async () => {
+    const { canInjectAnomaly } = await import('./chaos-sim.ts')
+    assert.equal(canInjectAnomaly({ health: 'Healthy' }, false), true)
+    assert.equal(canInjectAnomaly({ health: 'Degraded' }, false), false)
+    assert.equal(canInjectAnomaly({ health: 'Down' }, false), false)
+    assert.equal(canInjectAnomaly({ health: 'Down' }, true), true)
+    assert.equal(canInjectAnomaly(undefined, true), false)
+  })
+
+  it('healDurationMs stays inside the 8-15s window', async () => {
+    const { healDurationMs, MIN_HEAL_DURATION_MS, MAX_HEAL_DURATION_MS } = await import('./chaos-sim.ts')
+    assert.equal(healDurationMs(() => 0), MIN_HEAL_DURATION_MS)
+    assert.ok(healDurationMs(() => 0.99) < MAX_HEAL_DURATION_MS)
+    assert.ok(healDurationMs(() => 0.99) >= MIN_HEAL_DURATION_MS)
+  })
+
+  it('tickSelfHealing uses a fixed incident threshold and does not mutate input services', async () => {
+    const { tickSelfHealing, applyAnomalyToService } = await import('./chaos-sim.ts')
+    const crashed = applyAnomalyToService(makeHealthyService(), 'SERVICE_CRASH')
+    const before = [crashed]
+    const incidents = new Map([['AuthService', { startedAt: 10_000, healAfterMs: 10_000 }]])
+
+    const tooEarly = tickSelfHealing(before, incidents, 19_999, () => 0)
+    assert.equal(tooEarly.services[0].health, 'Down')
+    assert.equal(tooEarly.resolved.length, 0)
+
+    const ready = tickSelfHealing(before, incidents, 20_000, () => 0.5)
+    assert.equal(ready.changed, true)
+    assert.equal(ready.services[0].health, 'Healthy')
+    assert.equal(ready.services[0].isCrashed, false)
+    assert.equal(ready.services[0].outagesPrevented, 1)
+    assert.deepEqual(ready.resolved, [{ name: 'AuthService', prevAnomaly: 'SERVICE_CRASH' }])
+
+    // Input array untouched (pure function).
+    assert.equal(before[0].health, 'Down')
+  })
+})

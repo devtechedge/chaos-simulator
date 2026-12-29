@@ -15,7 +15,19 @@ import {
   MAX_LOG_ENTRIES,
   MAX_ANOMALY_HISTORY,
   makeHealthyService,
+  buildInitialLatencyHistory,
+  healDurationMs,
+  canInjectAnomaly,
+  tickSelfHealing,
+  recoveryMessage,
+  appendBounded,
+  totalOutagesPrevented,
+  nextTrafficVolume,
+  latencySampleForService,
+  restartService,
+  type ActiveIncident,
 } from '@/lib/chaos-sim'
+import { parseScenarioSteps, sanitizeScenarioName } from '@/lib/chaos-validation'
 
 const ANOMALY_TYPES: AnomalyType[] = ['500_ERROR', 'LATENCY_SPIKE', 'SERVICE_CRASH']
 
@@ -23,31 +35,18 @@ function uid(): string {
   return Math.random().toString(36).slice(2, 11)
 }
 
+/** UTC HH:MM:SS without locale formatting or hour-24 edge cases. */
+export function formatLogClock(ts: number): string {
+  return new Date(ts).toISOString().slice(11, 19)
+}
+
+const INITIAL_SERVICES: ServiceData[] = SERVICES_CONFIG.map((cfg) => makeHealthyService(cfg))
+
 export function useChaosEngine() {
-  // --- State ---
-  const [services, setServices] = useState<ServiceData[]>(() =>
-    SERVICES_CONFIG.map((cfg) => makeHealthyService(cfg))
+  const [services, setServices] = useState<ServiceData[]>(INITIAL_SERVICES)
+  const [latencyHistory, setLatencyHistory] = useState<Record<string, LatencySample[]>>(
+    buildInitialLatencyHistory
   )
-
-  const [latencyHistory, setLatencyHistory] = useState<Record<string, LatencySample[]>>(() => {
-    const now = Date.now()
-    const map: Record<string, LatencySample[]> = {}
-    for (const cfg of SERVICES_CONFIG) {
-      const samples: LatencySample[] = []
-      for (let i = MAX_LATENCY_SAMPLES - 1; i >= 0; i--) {
-        const ts = now - i * 1000
-        const jitter = Math.floor(Math.random() * 12 - 6)
-        samples.push({
-          timestamp: ts,
-          latencyMs: Math.max(1, cfg.baselineLatencyMs + jitter),
-          baselineLatencyMs: cfg.baselineLatencyMs,
-        })
-      }
-      map[cfg.name] = samples
-    }
-    return map
-  })
-
   const [anomalyHistory, setAnomalyHistory] = useState<AnomalyHistoryEntry[]>([])
   const [logs, setLogs] = useState<LogEvent[]>([])
   const [chaosEnabled, setChaosEnabled] = useState(true)
@@ -57,12 +56,23 @@ export function useChaosEngine() {
     totalSteps: number
   } | null>(null)
 
-  // --- Refs for mutable state that intervals read/write without re-render ---
+  // Refs mirror engine state for timer callbacks without re-subscribing intervals.
   const chaosEnabledRef = useRef(chaosEnabled)
-  chaosEnabledRef.current = chaosEnabled
+  const servicesRef = useRef<ServiceData[]>(INITIAL_SERVICES)
+  const incidentsRef = useRef<Map<string, ActiveIncident>>(new Map())
+  const scenarioTimersRef = useRef<ReturnType<typeof setTimeout>[]>([])
+  const bootLoggedRef = useRef(false)
 
-  // Track when each service's anomaly started (not in ServiceData to keep types clean)
-  const anomalyStartTimesRef = useRef<Map<string, number>>(new Map())
+  useEffect(() => {
+    chaosEnabledRef.current = chaosEnabled
+  }, [chaosEnabled])
+
+  /** Pure commit: state updater only computes values, never logs or calls other setters. */
+  const commitServices = useCallback((fn: (prev: ServiceData[]) => ServiceData[]) => {
+    const next = fn(servicesRef.current)
+    servicesRef.current = next
+    setServices(next)
+  }, [])
 
   // ============================================================
   // LOG SYSTEM
@@ -70,18 +80,15 @@ export function useChaosEngine() {
 
   const pushLog = useCallback(
     (level: LogEvent['level'], service: string, message: string): LogEvent => {
+      const now = Date.now()
       const entry: LogEvent = {
         id: uid(),
-        timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+        timestamp: formatLogClock(now),
         level,
         service,
         message,
       }
-      setLogs((prev) => {
-        const next = [...prev, entry]
-        if (next.length > MAX_LOG_ENTRIES) next.shift()
-        return next
-      })
+      setLogs((prev) => appendBounded(prev, entry, MAX_LOG_ENTRIES))
       return entry
     },
     []
@@ -96,35 +103,32 @@ export function useChaosEngine() {
       serviceName: string,
       type: AnomalyType,
       triggeredBy: 'auto' | 'manual' | 'scenario' = 'auto'
-    ): AnomalyHistoryEntry => {
+    ) => {
+      const now = Date.now()
       const entry: AnomalyHistoryEntry = {
         id: uid(),
         serviceName,
         type,
-        startedAt: Date.now(),
+        startedAt: now,
         resolvedAt: null,
         recoveryTimeMs: null,
         triggeredBy,
       }
-      setAnomalyHistory((prev) => {
-        const next = [...prev, entry]
-        if (next.length > MAX_ANOMALY_HISTORY) next.shift()
-        return next
-      })
-      return entry
+      setAnomalyHistory((prev) => appendBounded(prev, entry, MAX_ANOMALY_HISTORY))
     },
     []
   )
 
   const markAnomalyResolved = useCallback((serviceName: string) => {
+    const now = Date.now()
     setAnomalyHistory((prev) => {
       const next = [...prev]
       for (let i = next.length - 1; i >= 0; i--) {
         if (next[i].serviceName === serviceName && next[i].resolvedAt === null) {
           next[i] = {
             ...next[i],
-            resolvedAt: Date.now(),
-            recoveryTimeMs: Date.now() - next[i].startedAt,
+            resolvedAt: now,
+            recoveryTimeMs: now - next[i].startedAt,
           }
           return next
         }
@@ -134,29 +138,19 @@ export function useChaosEngine() {
   }, [])
 
   // ============================================================
-  // LATENCY SAMPLER
+  // LATENCY SAMPLER (reads mirror, never sets state inside another setter)
   // ============================================================
 
   const sampleAllLatencies = useCallback(() => {
-    setServices((current) => {
-      setLatencyHistory((prev) => {
-        const next = { ...prev }
-        for (const svc of current) {
-          const baseLatency = svc.isCrashed ? 0 : svc.latencyMs
-          const jitter = svc.health === 'Healthy' ? Math.floor(Math.random() * 8 - 4) : 0
-          const sample: LatencySample = {
-            timestamp: Date.now(),
-            latencyMs: Math.max(0, baseLatency + jitter),
-            baselineLatencyMs: svc.baselineLatencyMs,
-          }
-          const arr = [...(next[svc.name] || [])]
-          arr.push(sample)
-          if (arr.length > MAX_LATENCY_SAMPLES) arr.shift()
-          next[svc.name] = arr
-        }
-        return next
-      })
-      return current // don't trigger re-render for services
+    const now = Date.now()
+    setLatencyHistory((prev) => {
+      const next: Record<string, LatencySample[]> = {}
+      for (const svc of servicesRef.current) {
+        const jitter = svc.health === 'Healthy' ? Math.floor(Math.random() * 8 - 4) : 0
+        const sample = latencySampleForService(svc, now, jitter)
+        next[svc.name] = appendBounded(prev[svc.name] || [], sample, MAX_LATENCY_SAMPLES)
+      }
+      return next
     })
   }, [])
 
@@ -173,93 +167,68 @@ export function useChaosEngine() {
       const target =
         serviceName ||
         SERVICES_CONFIG[Math.floor(Math.random() * SERVICES_CONFIG.length)].name
-
       const anomalyType = type || ANOMALY_TYPES[Math.floor(Math.random() * ANOMALY_TYPES.length)]
-      pushAnomalyStart(target, anomalyType, triggeredBy)
+      const current = servicesRef.current.find((s) => s.name === target)
 
-      // Record anomaly start time for healing logic
-      anomalyStartTimesRef.current.set(target, Date.now())
+      // Skip before recording history or timers: no phantom incidents, no reset heal clock.
+      if (!canInjectAnomaly(current, type !== undefined)) return
 
-      setServices((prev) => {
-        const next = prev.map((svc) => {
-          if (svc.name !== target) return svc
-          if (svc.health !== 'Healthy' && !type) return svc
+      let logMessage = ''
+      let nextService: ServiceData = current
 
-          let updated: ServiceData = {
-            ...svc,
-            anomaly: anomalyType,
+      switch (anomalyType) {
+        case '500_ERROR': {
+          const errorRate = Math.floor(Math.random() * 60) + 40
+          nextService = { ...current, health: 'Down', anomaly: '500_ERROR' }
+          logMessage = `HTTP 500 Internal Server Error - ${errorRate}% of requests failing. Service marked DOWN.`
+          break
+        }
+        case 'LATENCY_SPIKE': {
+          const spikeLatency = Math.floor(Math.random() * 4000) + 2000
+          nextService = {
+            ...current,
+            health: 'Degraded',
+            latencyMs: spikeLatency,
+            anomaly: 'LATENCY_SPIKE',
           }
-
-          switch (anomalyType) {
-            case '500_ERROR': {
-              const errorRate = Math.floor(Math.random() * 60) + 40
-              updated = {
-                ...updated,
-                health: 'Down',
-                anomaly: anomalyType,
-              }
-              pushLog(
-                'CRITICAL',
-                target,
-                `HTTP 500 Internal Server Error - ${errorRate}% of requests failing. Service marked DOWN.`
-              )
-              break
-            }
-            case 'LATENCY_SPIKE': {
-              const spikeLatency = Math.floor(Math.random() * 4000) + 2000
-              updated = {
-                ...updated,
-                health: 'Degraded',
-                latencyMs: spikeLatency,
-                anomaly: anomalyType,
-              }
-              pushLog(
-                'CRITICAL',
-                target,
-                `Latency spiked to ${spikeLatency}ms (baseline: ${svc.baselineLatencyMs}ms). Service DEGRADED.`
-              )
-              break
-            }
-            case 'SERVICE_CRASH': {
-              updated = {
-                ...updated,
-                health: 'Down',
-                isCrashed: true,
-                latencyMs: 0,
-                requestVolume: 0,
-                anomaly: anomalyType,
-              }
-              pushLog(
-                'CRITICAL',
-                target,
-                `Service CRASHED - process terminated unexpectedly. All traffic halted.`
-              )
-              break
-            }
-            case 'NETWORK_PARTITION': {
-              updated = {
-                ...updated,
-                health: 'Down',
-                isCrashed: true,
-                latencyMs: 0,
-                requestVolume: 0,
-                anomaly: anomalyType,
-              }
-              pushLog(
-                'CRITICAL',
-                target,
-                `MASSIVE NETWORK PARTITION - complete connectivity loss. Service unreachable.`
-              )
-              break
-            }
+          logMessage = `Latency spiked to ${spikeLatency}ms (baseline: ${current.baselineLatencyMs}ms). Service DEGRADED.`
+          break
+        }
+        case 'SERVICE_CRASH': {
+          nextService = {
+            ...current,
+            health: 'Down',
+            isCrashed: true,
+            latencyMs: 0,
+            requestVolume: 0,
+            anomaly: 'SERVICE_CRASH',
           }
+          logMessage = 'Service CRASHED - process terminated unexpectedly. All traffic halted.'
+          break
+        }
+        case 'NETWORK_PARTITION': {
+          nextService = {
+            ...current,
+            health: 'Down',
+            isCrashed: true,
+            latencyMs: 0,
+            requestVolume: 0,
+            anomaly: 'NETWORK_PARTITION',
+          }
+          logMessage = 'MASSIVE NETWORK PARTITION - complete connectivity loss. Service unreachable.'
+          break
+        }
+      }
 
-          return updated
-        })
-        return next
+      incidentsRef.current.set(target, {
+        startedAt: Date.now(),
+        healAfterMs: healDurationMs(),
       })
+      commitServices((prev) => prev.map((s) => (s.name === target ? nextService : s)))
+      pushAnomalyStart(target, anomalyType, triggeredBy)
+      pushLog('CRITICAL', target, logMessage)
     },
-    [pushAnomalyStart, pushLog]
+    [commitServices, pushAnomalyStart, pushLog]
   )
 
   // ============================================================
@@ -267,129 +236,98 @@ export function useChaosEngine() {
   // ============================================================
 
   const runSelfHealingCycle = useCallback(() => {
-    setServices((prev) => {
-      let changed = false
-      const now = Date.now()
-      const next = prev.map((svc) => {
-        if (svc.health === 'Healthy') {
-          // Jitter healthy services
-          const jitterLatency = Math.max(1, svc.baselineLatencyMs + Math.floor(Math.random() * 20 - 10))
-          const jitterVolume = Math.max(100, svc.requestVolume + Math.floor(Math.random() * 60 - 30))
-          if (jitterLatency !== svc.latencyMs || jitterVolume !== svc.requestVolume) changed = true
-          return { ...svc, latencyMs: jitterLatency, requestVolume: jitterVolume }
-        }
+    const result = tickSelfHealing(
+      servicesRef.current,
+      incidentsRef.current,
+      Date.now()
+    )
+    if (!result.changed) return
 
-        // Check if enough time has passed for healing (8-15s)
-        const startedAt = anomalyStartTimesRef.current.get(svc.name)
-        if (!startedAt) return svc
-        const anomalyAge = now - startedAt
-        const healThreshold = 8000 + Math.random() * 7000
-        if (anomalyAge < healThreshold) return svc
-
-        // Heal the service
-        changed = true
-        const prevAnomaly = svc.anomaly
-        const cfg = SERVICES_CONFIG.find((c) => c.name === svc.name)!
-
-        // Clear anomaly start time
-        anomalyStartTimesRef.current.delete(svc.name)
-
-        const recoveryMsg =
-          prevAnomaly === 'SERVICE_CRASH'
-            ? `Self-healing worker successfully recycled worker pool. Service restarted and healthy.`
-            : prevAnomaly === 'NETWORK_PARTITION'
-            ? `Self-healing worker re-established network routes. Connectivity restored.`
-            : prevAnomaly === '500_ERROR'
-            ? `Self-healing worker performed automatic failover. Error rate normalized.`
-            : `Self-healing worker scaled resources and restored baseline latency.`
-
-        pushLog('RESOLVED', svc.name, recoveryMsg)
-        markAnomalyResolved(svc.name)
-
-        return {
-          ...svc,
-          health: 'Healthy' as const,
-          latencyMs: cfg.baselineLatencyMs,
-          isCrashed: false,
-          requestVolume: cfg.baseRequestVolume + Math.floor(Math.random() * 200 - 100),
-          outagesPrevented: svc.outagesPrevented + 1,
-          anomaly: null,
-        }
-      })
-      return changed ? next : prev
-    })
-  }, [pushLog, markAnomalyResolved])
+    commitServices(() => result.services)
+    for (const item of result.resolved) {
+      incidentsRef.current.delete(item.name)
+      pushLog('RESOLVED', item.name, recoveryMessage(item.prevAnomaly))
+      markAnomalyResolved(item.name)
+    }
+  }, [commitServices, pushLog, markAnomalyResolved])
 
   // ============================================================
   // TRAFFIC SIMULATOR
   // ============================================================
 
   const simulateTraffic = useCallback(() => {
-    setServices((prev) =>
+    commitServices((prev) =>
       prev.map((svc) => {
-        if (svc.health === 'Healthy') {
-          return {
-            ...svc,
-            requestVolume: Math.max(50, svc.requestVolume + Math.floor(Math.random() * 80 - 40)),
-          }
-        } else if (svc.health === 'Degraded') {
-          return {
-            ...svc,
-            requestVolume: Math.max(20, svc.requestVolume - Math.floor(Math.random() * 50)),
-          }
-        }
-        return svc
+        if (svc.health !== 'Healthy' && svc.health !== 'Degraded') return svc
+        const delta =
+          svc.health === 'Healthy'
+            ? Math.floor(Math.random() * 80 - 40)
+            : -Math.floor(Math.random() * 50)
+        return { ...svc, requestVolume: nextTrafficVolume(svc, delta) }
       })
     )
-  }, [])
+  }, [commitServices])
 
   // ============================================================
   // SCENARIO RUNNER
   // ============================================================
 
-  const activeTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>[]>>(new Map())
+  const clearScenarioTimers = useCallback(() => {
+    for (const t of scenarioTimersRef.current) clearTimeout(t)
+    scenarioTimersRef.current = []
+  }, [])
 
   const runScenario = useCallback(
-    (name: string, steps: ScenarioStep[]) => {
-      const scenarioId = uid()
+    (rawName: string, rawSteps: ScenarioStep[]) => {
+      const steps = parseScenarioSteps(rawSteps)
+      if (!steps) {
+        pushLog('WARN', 'ChaosEngine', 'Scenario rejected: invalid steps or limits exceeded.')
+        return
+      }
+
+      // Starting a new scenario cancels timers from any previous one.
+      clearScenarioTimers()
+      const name = sanitizeScenarioName(rawName)
       const timers: ReturnType<typeof setTimeout>[] = []
+      scenarioTimersRef.current = timers
 
       pushLog('WARN', 'ChaosEngine', `SCENARIO STARTED: "${name}" - ${steps.length} step(s) queued.`)
 
-      let stepIndex = 0
-      for (const step of steps) {
+      // Steps carry absolute offsets from scenario start (presets and builder agree).
+      let lastOffsetMs = 0
+      steps.forEach((step, index) => {
+        lastOffsetMs = Math.max(lastOffsetMs, step.delayMs)
         const t = setTimeout(() => {
-          stepIndex++
           pushLog(
             'INFO',
             'ChaosEngine',
-            `Scenario step ${stepIndex}/${steps.length}: inject ${step.type} on ${step.service}`
+            `Scenario step ${index + 1}/${steps.length}: inject ${step.type} on ${step.service}`
           )
           setActiveScenario({
             name,
-            currentStep: stepIndex,
+            currentStep: index + 1,
             totalSteps: steps.length,
           })
           injectAnomaly(step.service, step.type, 'scenario')
         }, step.delayMs)
         timers.push(t)
-      }
+      })
 
-      // Completion notification
-      const totalDuration = steps.reduce((sum, s) => sum + s.delayMs, 0) + 2000
+      const totalDuration = lastOffsetMs + 2000
       const completionTimer = setTimeout(() => {
         pushLog(
           'INFO',
           'ChaosEngine',
           `SCENARIO COMPLETE: "${name}" - all ${steps.length} step(s) executed.`
         )
-        setTimeout(() => setActiveScenario(null), 3000)
+        const dismissTimer = setTimeout(() => {
+          setActiveScenario(null)
+        }, 3000)
+        timers.push(dismissTimer)
       }, totalDuration)
       timers.push(completionTimer)
-
-      activeTimersRef.current.set(scenarioId, timers)
     },
-    [pushLog, injectAnomaly]
+    [clearScenarioTimers, injectAnomaly, pushLog]
   )
 
   // ============================================================
@@ -398,68 +336,54 @@ export function useChaosEngine() {
 
   const handleManualRestart = useCallback(
     (serviceName: string) => {
-      setServices((prev) =>
-        prev.map((svc) => {
-          if (svc.name !== serviceName) return svc
-          const wasAnomalous = svc.anomaly !== null
-          if (wasAnomalous) markAnomalyResolved(serviceName)
-          const cfg = SERVICES_CONFIG.find((c) => c.name === serviceName)!
-          pushLog(
-            'INFO',
-            serviceName,
-            `Manual restart triggered by operator. Service forcefully recycled and restored to HEALTHY.`
-          )
-          return {
-            ...svc,
-            health: 'Healthy' as const,
-            latencyMs: cfg.baselineLatencyMs,
-            isCrashed: false,
-            requestVolume: cfg.baseRequestVolume,
-            anomaly: null,
-          }
-        })
+      const current = servicesRef.current.find((s) => s.name === serviceName)
+      if (!current) return
+
+      incidentsRef.current.delete(serviceName)
+      commitServices((prev) =>
+        prev.map((svc) => (svc.name === serviceName ? restartService(svc) : svc))
+      )
+      if (current.anomaly !== null) markAnomalyResolved(serviceName)
+      pushLog(
+        'INFO',
+        serviceName,
+        'Manual restart triggered by operator. Service forcefully recycled and restored to HEALTHY.'
       )
     },
-    [pushLog, markAnomalyResolved]
+    [commitServices, pushLog, markAnomalyResolved]
   )
 
   const handleTriggerPartition = useCallback(() => {
-    pushLog(
-      'WARN',
-      'ChaosEngine',
-      `OPERATOR TRIGGERED: Massive Network Partition - all services affected!`
-    )
+    pushLog('WARN', 'ChaosEngine', 'OPERATOR TRIGGERED: Massive Network Partition - all services affected!')
     for (const cfg of SERVICES_CONFIG) {
       injectAnomaly(cfg.name, 'NETWORK_PARTITION', 'manual')
     }
   }, [pushLog, injectAnomaly])
 
-  const handleToggleChaos = useCallback((enabled: boolean) => {
-    setChaosEnabled(enabled)
-    pushLog(
-      'INFO',
-      'ChaosEngine',
-      `Chaos Injector Engine ${enabled ? 'ENABLED' : 'DISABLED'} by operator.`
-    )
-  }, [pushLog])
+  const handleToggleChaos = useCallback(
+    (enabled: boolean) => {
+      chaosEnabledRef.current = enabled
+      setChaosEnabled(enabled)
+      pushLog('INFO', 'ChaosEngine', `Chaos Injector Engine ${enabled ? 'ENABLED' : 'DISABLED'} by operator.`)
+    },
+    [pushLog]
+  )
 
   // ============================================================
   // INTERVALS - Start/Stop lifecycle
   // ============================================================
 
   useEffect(() => {
-    // Initial log entries
-    pushLog('INFO', 'ChaosEngine', 'System initialized. All 3 microservices reporting HEALTHY.')
-    pushLog(
-      'INFO',
-      'ChaosEngine',
-      'Self-healing recovery worker online. Monitoring service health every 5 seconds.'
-    )
-    pushLog(
-      'INFO',
-      'ChaosEngine',
-      'Chaos Injector Engine armed. First random anomaly in 30 seconds.'
-    )
+    if (!bootLoggedRef.current) {
+      bootLoggedRef.current = true
+      pushLog('INFO', 'ChaosEngine', 'System initialized. All 3 microservices reporting HEALTHY.')
+      pushLog(
+        'INFO',
+        'ChaosEngine',
+        'Self-healing recovery worker online. Monitoring service health every 5 seconds.'
+      )
+      pushLog('INFO', 'ChaosEngine', 'Chaos Injector Engine armed. First random anomaly in 30 seconds.')
+    }
 
     const chaosInterval = setInterval(() => {
       if (chaosEnabledRef.current) {
@@ -484,19 +408,16 @@ export function useChaosEngine() {
       clearInterval(healerInterval)
       clearInterval(trafficInterval)
       clearInterval(latencyInterval)
-      // Clear any active scenario timers
-      for (const timers of activeTimersRef.current.values()) {
-        timers.forEach(clearTimeout)
-      }
-      activeTimersRef.current.clear()
+      clearScenarioTimers()
     }
-  }, [injectAnomaly, runSelfHealingCycle, simulateTraffic, sampleAllLatencies, pushLog])
-
-  // ============================================================
-  // DERIVED STATE
-  // ============================================================
-
-  const totalOutagesPrevented = services.reduce((sum, s) => sum + s.outagesPrevented, 0)
+  }, [
+    injectAnomaly,
+    runSelfHealingCycle,
+    simulateTraffic,
+    sampleAllLatencies,
+    pushLog,
+    clearScenarioTimers,
+  ])
 
   return {
     // State
@@ -506,7 +427,7 @@ export function useChaosEngine() {
     anomalyHistory,
     chaosEnabled,
     activeScenario,
-    totalOutagesPrevented,
+    totalOutagesPrevented: totalOutagesPrevented(services),
 
     // Actions
     setChaosEnabled: handleToggleChaos,

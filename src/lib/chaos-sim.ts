@@ -124,3 +124,104 @@ export function shouldHeal(startedAt: number | null | undefined, now: number, th
   if (!startedAt) return false
   return now - startedAt >= thresholdMs
 }
+
+// Fixed UTC reference for the initial sparkline window so SSR and client
+// hydration render identical chart points. Live samples replace it after mount.
+export const INITIAL_LATENCY_REFERENCE_TS = Date.UTC(2026, 0, 1, 0, 0, 0)
+
+export function buildInitialLatencyHistory(
+  referenceTs: number = INITIAL_LATENCY_REFERENCE_TS
+): Record<string, LatencySample[]> {
+  // Local mulberry32 state (never module-global mutable state).
+  let state = 0x5eed1234
+  const nextRand = () => {
+    state += 0x6d2b79f5
+    let t = state
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+
+  const map: Record<string, LatencySample[]> = {}
+  for (const cfg of SERVICES_CONFIG) {
+    map[cfg.name] = []
+  }
+
+  for (let i = MAX_LATENCY_SAMPLES - 1; i >= 0; i--) {
+    const ts = referenceTs - i * 1000
+    for (const cfg of SERVICES_CONFIG) {
+      const jitter = Math.floor(nextRand() * 12 - 6)
+      map[cfg.name].push({
+        timestamp: ts,
+        latencyMs: Math.max(1, cfg.baselineLatencyMs + jitter),
+        baselineLatencyMs: cfg.baselineLatencyMs,
+      })
+    }
+  }
+  return map
+}
+
+export const MIN_HEAL_DURATION_MS = 8000
+export const MAX_HEAL_DURATION_MS = 15000
+
+export function healDurationMs(random: () => number = Math.random): number {
+  return MIN_HEAL_DURATION_MS + random() * (MAX_HEAL_DURATION_MS - MIN_HEAL_DURATION_MS)
+}
+
+/**
+ * Auto-injection (no explicit type) must never re-inject an already-unhealthy
+ * service. Operator- and scenario-targeted injections pass an explicit type.
+ */
+export function canInjectAnomaly(
+  svc: Pick<ServiceData, 'health'> | undefined,
+  hasExplicitType: boolean
+): svc is ServiceData {
+  if (!svc) return false
+  return svc.health === 'Healthy' || hasExplicitType
+}
+
+export interface ActiveIncident {
+  startedAt: number
+  healAfterMs: number
+}
+
+/**
+ * Pure self-healing cycle: no state setters or logging inside React updaters.
+ * Each incident's heal threshold is fixed when the incident starts, never
+ * re-rolled on every tick.
+ */
+export function tickSelfHealing(
+  services: ServiceData[],
+  incidents: ReadonlyMap<string, ActiveIncident>,
+  now: number,
+  random: () => number = Math.random
+): {
+  services: ServiceData[]
+  resolved: { name: string; prevAnomaly: AnomalyType | null }[]
+  changed: boolean
+} {
+  let changed = false
+  const resolved: { name: string; prevAnomaly: AnomalyType | null }[] = []
+
+  const next = services.map((svc) => {
+    if (svc.health === 'Healthy') {
+      const jitterLatency = Math.floor(random() * 20 - 10)
+      const jitterVolume = Math.floor(random() * 60 - 30)
+      const latencyMs = Math.max(1, svc.baselineLatencyMs + jitterLatency)
+      const requestVolume = Math.max(100, svc.requestVolume + jitterVolume)
+      if (latencyMs !== svc.latencyMs || requestVolume !== svc.requestVolume) changed = true
+      return { ...svc, latencyMs, requestVolume }
+    }
+
+    const incident = incidents.get(svc.name)
+    const startedAt = incident ? incident.startedAt : null
+    const thresholdMs = incident ? incident.healAfterMs : MIN_HEAL_DURATION_MS
+    if (!shouldHeal(startedAt, now, thresholdMs)) return svc
+
+    changed = true
+    resolved.push({ name: svc.name, prevAnomaly: svc.anomaly })
+    return healService(svc, Math.floor(random() * 200 - 100))
+  })
+
+  return { services: changed ? next : services, resolved, changed }
+}
